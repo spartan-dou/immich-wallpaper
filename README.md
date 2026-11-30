@@ -76,11 +76,14 @@ Clic gauche sur l'icône près de l'horloge, ou menu de l'icône → **Paramètr
 | **Planification** | plage horaire, pauses (batterie, connexion limitée, plein écran), préchargement |
 | **Saisons et heures** | règles d'albums par saison et/ou plage horaire |
 | **Légende** | lieu, date, position du texte, icône du bureau, écran de verrouillage |
+| **Confidentialité** | code PIN pour ouvrir les réglages, masquer l'aperçu des photos des albums |
 | **Mises à jour** | mises à jour automatiques, version |
 
 En bas : **Image suivante**, **Fermer** (touche Échap), qui propose d'enregistrer s'il reste des modifications, et **Enregistrer** (touche Entrée). L'état de l'appli (« prochaine à 14:05 », « en pause »…) est rappelé en bas de la barre latérale. Tout se fait aussi au clavier : Tab, Espace pour cocher, flèches dans la grille d'albums, Ctrl+Tab pour changer de page. Une erreur (URL invalide, heure mal écrite…) est expliquée et rien n'est enregistré.
 
-Les vignettes de couverture sont téléchargées depuis ton serveur après le test de connexion (même token, même certificat épinglé), gardées en mémoire le temps de la session, jamais écrites sur le disque. La fenêtre est dessinée par l'appli elle-même (GDI+ de Windows), sans navigateur ni port ouvert, et reste nette à toutes les échelles d'affichage.
+Les vignettes de couverture sont téléchargées depuis ton serveur après le test de connexion (même token, même certificat épinglé), gardées en mémoire le temps de la session, jamais écrites sur le disque. **Confidentialité → Masquer l'aperçu des photos des albums** les remplace par une icône neutre : plus aucune vignette n'est alors téléchargée ni affichée.
+
+**Code PIN** (Confidentialité) : de 4 à 12 chiffres, demandé à chaque ouverture de la fenêtre de réglages ; tant qu'il n'est pas saisi, rien n'est affiché ni chargé (ni réglages, ni albums). Après 5 erreurs, il faut attendre 30 s entre deux essais. Il est enregistré haché (SHA-256 salé et itéré, `settings_pin` dans `config.json`), jamais en clair. C'est un frein pour qui passe devant le PC, pas une protection contre quelqu'un qui peut modifier tes fichiers : **en cas d'oubli**, quitte l'appli, supprime la ligne `settings_pin` de `config.json` et relance-la. Le menu de l'icône (image suivante, pause, quitter…) reste accessible sans code. La fenêtre est dessinée par l'appli elle-même (GDI+ de Windows), sans navigateur ni port ouvert, et reste nette à toutes les échelles d'affichage.
 
 ## Plusieurs écrans et mode hors ligne
 
