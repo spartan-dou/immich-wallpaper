@@ -79,6 +79,13 @@ pub struct Config {
     #[serde(deserialize_with = "null_default")]
     pub album_rules: Vec<AlbumRule>,
     pub preload: bool,
+
+    // Confidentialité (fenêtre de réglages).
+    /// Code PIN demandé à l'ouverture des réglages, haché (voir `hash_pin`) ; vide = aucun.
+    #[serde(deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub settings_pin: String,
+    /// Albums affichés sans leur photo de couverture dans les réglages.
+    pub hide_album_covers: bool,
 }
 
 impl Default for Config {
@@ -112,6 +119,8 @@ impl Default for Config {
             pause_on_fullscreen: false,
             album_rules: vec![],
             preload: true,
+            settings_pin: String::new(),
+            hide_album_covers: false,
         }
     }
 }
@@ -129,6 +138,73 @@ pub fn protect_secret(_s: &str) -> Option<String> {
 #[cfg(not(windows))]
 pub fn unprotect_secret(_enc: &str) -> Result<String, String> {
     Err("clé chiffrée par Windows, illisible sur ce système".into())
+}
+
+// ---------- code PIN des réglages ----------
+
+/// Longueur acceptée pour le code PIN (chiffres uniquement).
+pub const PIN_MIN: usize = 4;
+pub const PIN_MAX: usize = 12;
+const PIN_ROUNDS: u32 = 100_000;
+
+/// Vérifie qu'un code PIN saisi est acceptable.
+pub fn validate_pin(pin: &str) -> Res<()> {
+    if pin.len() < PIN_MIN || pin.len() > PIN_MAX || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return err(format!("le code PIN doit comporter de {PIN_MIN} à {PIN_MAX} chiffres"));
+    }
+    Ok(())
+}
+
+fn pin_digest(salt: &[u8], pin: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h: [u8; 32] = Sha256::new().chain_update(salt).chain_update(pin.as_bytes()).finalize().into();
+    for _ in 1..PIN_ROUNDS {
+        h = Sha256::new()
+            .chain_update(h)
+            .chain_update(salt)
+            .chain_update(pin.as_bytes())
+            .finalize()
+            .into();
+    }
+    h
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Hache un code PIN (sel aléatoire, SHA-256 itéré) : « v1$<sel>$<empreinte> » en hexadécimal.
+/// Ce n'est qu'un frein pour qui passe devant le PC : avec un code de quelques chiffres et l'accès
+/// au fichier, il se retrouve vite ; et supprimer la ligne du fichier retire le code.
+pub fn hash_pin(pin: &str) -> String {
+    let salt: Vec<u8> = (0..16).map(|_| fastrand::u8(..)).collect();
+    format!("v1${}${}", hex(&salt), hex(&pin_digest(&salt, pin)))
+}
+
+/// Le code saisi correspond au code enregistré. Une valeur enregistrée illisible ne laisse rien passer.
+pub fn check_pin(stored: &str, pin: &str) -> bool {
+    let mut parts = stored.trim().split('$');
+    let (Some("v1"), Some(salt), Some(want), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Some(salt), Some(want)) = (unhex(salt), unhex(want)) else {
+        return false;
+    };
+    if salt.is_empty() || want.len() != 32 {
+        return false;
+    }
+    let got = pin_digest(&salt, pin.trim());
+    got.iter().zip(&want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 // ---------- lecture / écriture ----------
@@ -674,5 +750,41 @@ mod tests {
         let again = read_config(&path).unwrap();
         assert_eq!(again.api_key, KEY);
         assert!(again.api_key_protected.is_empty());
+    }
+
+    #[test]
+    fn settings_pin() {
+        for bad in ["", "123", "1234567890123", "12a4", " 1234", "１２３４"] {
+            assert!(validate_pin(bad).is_err(), "{bad:?} accepté");
+        }
+        validate_pin("0042").unwrap();
+        let h = hash_pin("0042");
+        assert!(h.starts_with("v1$") && !h.contains("0042"), "{h}");
+        assert_ne!(h, hash_pin("0042"), "sel identique");
+        assert!(check_pin(&h, "0042"));
+        assert!(!check_pin(&h, "0043") && !check_pin(&h, "") && !check_pin(&h, "00420"));
+        // Valeur enregistrée abîmée : rien ne passe.
+        for stored in [
+            "",
+            "0042",
+            "v1$$",
+            "v2$00$00",
+            &h[..h.len() - 2],
+            &format!("{h}$x"),
+            &h.replace("v1", "v0"),
+        ] {
+            assert!(!check_pin(stored, "0042"), "{stored:?} accepté");
+        }
+        // Absent du fichier tant qu'aucun code n'est défini, relu sinon.
+        let path = crate::testutil::temp_dir("cfg_pin").join("config.json");
+        let mut c = base();
+        save_config(&path, &c).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("settings_pin"));
+        c.settings_pin = h.clone();
+        c.hide_album_covers = true;
+        save_config(&path, &c).unwrap();
+        let again = read_config(&path).unwrap();
+        assert_eq!(again.settings_pin, h);
+        assert!(again.hide_album_covers);
     }
 }

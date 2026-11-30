@@ -115,6 +115,7 @@ const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
 const EN_CHANGE: u32 = 0x0300;
 const EM_SETCUEBANNER: u32 = 0x1501;
+const EM_LIMITTEXT: u32 = 0x00C5;
 const DLGC_WANTARROWS: isize = 0x0001;
 const DLGC_UNDEFPUSHBUTTON: isize = 0x0020;
 const DLGC_WANTCHARS: isize = 0x0080;
@@ -149,7 +150,7 @@ const CLASS_GRID: PCWSTR = w!("ImmichWallpaperAlbumGrid");
 const DLG_W: i32 = 1000; // zone cliente à l'ouverture
 const DLG_H: i32 = 700;
 const MIN_W: i32 = 880;
-const MIN_H: i32 = 560;
+const MIN_H: i32 = 600;
 const SIDEBAR_W: i32 = 236;
 const FOOTER_H: i32 = 68;
 const PAD: i32 = 32; // marge du contenu
@@ -164,14 +165,19 @@ const PAGE_DISPLAY: usize = 2;
 const PAGE_SCHEDULE: usize = 3;
 const PAGE_RULES: usize = 4;
 const PAGE_CAPTION: usize = 5;
-const PAGE_UPDATES: usize = 6;
-const PAGES: [(&str, Icon); 7] = [
+const PAGE_PRIVACY: usize = 6;
+const PAGE_UPDATES: usize = 7;
+const NPAGES: usize = 8;
+/// Écran « code PIN » affiché à la place des pages tant que les réglages sont verrouillés.
+const PAGE_LOCK: usize = NPAGES;
+const PAGES: [(&str, Icon); NPAGES] = [
     ("Serveur", Icon::Server),
     ("Albums", Icon::Albums),
     ("Affichage", Icon::Display),
     ("Planification", Icon::Clock),
     ("Saisons et heures", Icon::Calendar),
     ("Légende", Icon::Pin),
+    ("Confidentialité", Icon::Lock),
     ("Mises à jour", Icon::Update),
 ];
 
@@ -199,6 +205,10 @@ const LINK_HINT: &str = "Le fond d'écran n'est pas cliquable sous Windows : cet
                          dans le menu de l'icône près de l'horloge, ouvre la photo affichée.";
 const LOCK_HINT: &str = "Dans Windows : Paramètres → Personnalisation → Écran de verrouillage → « Image » (et non « Windows \
                          à la une »).";
+const COVERS_HINT: &str = "Les albums s'affichent sans leur photo de couverture, et aucune vignette n'est téléchargée.";
+const PIN_CODE_HINT: &str = "De 4 à 12 chiffres, demandé à chaque ouverture des réglages. Il arrête les curieux, pas \
+                             quelqu'un qui peut modifier tes fichiers : en cas d'oubli, supprime la ligne « settings_pin » \
+                             de config.json.";
 const UPDATE_HINT: &str = "Vérification au démarrage puis une fois par jour, depuis les releases GitHub du projet \
                            uniquement ; l'empreinte SHA-256 détecte un fichier corrompu (les releases ne sont pas signées).";
 const UPDATE_PORTABLE_HINT: &str = "Version portable : une nouvelle version est seulement annoncée dans le menu de l'icône \
@@ -386,6 +396,7 @@ enum Icon {
     Refresh,
     Next,
     Trash,
+    Lock,
 }
 
 struct Canvas(*mut GpGraphics);
@@ -659,6 +670,26 @@ impl Canvas {
                 self.lines(&[p(9.0, 7.0), p(9.5, 4.0), p(14.5, 4.0), p(15.0, 7.0)], c, wd);
                 self.lines(&[p(6.0, 7.0), p(7.0, 20.0), p(17.0, 20.0), p(18.0, 7.0)], c, wd);
             }
+            Icon::Lock => {
+                let (x0, y0) = p(4.5, 10.5);
+                self.stroke_round(
+                    Rf {
+                        x: x0,
+                        y: y0,
+                        w: 15.0 * s,
+                        h: 10.0 * s,
+                    },
+                    2.2 * s,
+                    c,
+                    wd,
+                );
+                let (cx, cy) = p(12.0, 7.5);
+                self.arc((cx, cy, 4.0 * s), 180.0, 180.0, c, wd);
+                self.lines(&[p(8.0, 7.5), p(8.0, 10.5)], c, wd);
+                self.lines(&[p(16.0, 7.5), p(16.0, 10.5)], c, wd);
+                let (kx, ky) = p(12.0, 15.5);
+                self.fill_circle(kx, ky, 1.4 * s, c);
+            }
         }
     }
 }
@@ -894,6 +925,10 @@ static OPEN_HWND: AtomicIsize = AtomicIsize::new(0);
 static LOADED_ALBUMS: AtomicUsize = AtomicUsize::new(0);
 /// Contrôle survolé par la souris.
 static HOT: AtomicIsize = AtomicIsize::new(0);
+/// Codes PIN erronés à la suite, et attente imposée après trop d'essais (même fenêtre rouverte).
+static PIN_FAILS: Mutex<(u32, Option<std::time::Instant>)> = Mutex::new((0, None));
+const PIN_TRIES: u32 = 5;
+const PIN_WAIT_SECS: u64 = 30;
 
 /// Résultats des tâches de fond, par fenêtre (handle), récupérés sur le thread de l'interface.
 enum Done {
@@ -948,6 +983,9 @@ pub fn pre_translate(msg: &MSG) -> bool {
             && GetKeyState(VK_CONTROL) < 0
             && (msg.hwnd == w.hwnd || IsChild(w.hwnd, msg.hwnd).as_bool())
         {
+            if w.st.borrow().locked {
+                return true; // pas d'accès aux pages avant le code PIN
+            }
             let n = PAGES.len();
             let d = if GetKeyState(VK_SHIFT) < 0 { n - 1 } else { 1 };
             let page = w.st.borrow().page;
@@ -1152,7 +1190,7 @@ fn create_owner(hinst: HINSTANCE, parent: HWND, id: usize, text: &str) -> HWND {
 /// Handles des contrôles permanents.
 #[derive(Default, Clone, Copy)]
 struct Ctl {
-    nav: [HWND; 7],
+    nav: [HWND; NPAGES],
     content: HWND,
     b_next: HWND,
     b_close: HWND,
@@ -1197,8 +1235,16 @@ struct Ctl {
     s_caption: HWND,
     t_link: HWND,
     t_lock: HWND,
+    // Confidentialité
+    t_hide_covers: HWND,
+    b_del_pin: HWND,
+    e_pin: HWND,
+    e_pin2: HWND,
     // Mises à jour
     t_update: HWND,
+    // Écran de verrouillage des réglages
+    e_unlock: HWND,
+    b_unlock: HWND,
 }
 
 /// Création des contrôles : identifiants, ordre de tabulation, pages.
@@ -1208,7 +1254,7 @@ struct Builder {
     next_id: usize,
     owners: HashMap<isize, Owner>,
     edits: Vec<HWND>,
-    pages: [Vec<HWND>; 7],
+    pages: [Vec<HWND>; NPAGES + 1],
     page: usize,
 }
 
@@ -1343,8 +1389,21 @@ fn build(b: &mut Builder, main: HWND) -> Ctl {
     c.t_link = b.toggle(p, "Icône « Voir cette photo dans Immich » sur le bureau", LINK_HINT);
     c.t_lock = b.toggle(p, "Appliquer aussi à l'écran de verrouillage", LOCK_HINT);
 
+    b.page = PAGE_PRIVACY;
+    c.t_hide_covers = b.toggle(p, "Masquer l'aperçu des photos des albums", COVERS_HINT);
+    c.b_del_pin = b.owner(p, Kind::Danger, "Supprimer", "", Some(Icon::Trash));
+    c.e_pin = b.edit(p, ES_PASSWORD | ES_NUMBER, "");
+    c.e_pin2 = b.edit(p, ES_PASSWORD | ES_NUMBER, "");
+
     b.page = PAGE_UPDATES;
     c.t_update = b.toggle(p, "Installer automatiquement les nouvelles versions", UPDATE_HINT);
+
+    b.page = PAGE_LOCK;
+    c.e_unlock = b.edit(p, ES_PASSWORD | ES_NUMBER, "Code PIN");
+    c.b_unlock = b.owner(p, Kind::Primary, "Déverrouiller", "", Some(Icon::Lock));
+    for e in [c.e_pin, c.e_pin2, c.e_unlock] {
+        send(e, EM_LIMITTEXT, crate::config::PIN_MAX, 0);
+    }
 
     // Barre du bas (hors des pages).
     let id = b.id();
@@ -1403,6 +1462,10 @@ struct State {
     test_msg: (String, Tone),
     msg: (String, Tone),
     cover_server: String, // serveur des vignettes affichées
+    /// Code PIN haché : celui à saisir tant que `locked`, puis celui du formulaire (vide = aucun).
+    pin: String,
+    locked: bool,
+    lock_msg: (String, Tone),
 }
 
 /// Réponse d'une boîte de message (remplaçable par les tests).
@@ -1414,7 +1477,7 @@ struct Win {
     hinst: HINSTANCE,
     c: Ctl,
     edits: Vec<HWND>,
-    pages: [Vec<HWND>; 7],
+    pages: [Vec<HWND>; NPAGES + 1],
     next_id: Cell<usize>,
     fonts: RefCell<Fonts>,
     dpi: Cell<u32>,
@@ -1709,6 +1772,7 @@ impl Win {
             }
         };
         let theme = if system_dark() { DARK } else { LIGHT };
+        let pin = settings.settings_pin();
         let w = Rc::new(Win {
             settings,
             hwnd,
@@ -1736,9 +1800,21 @@ impl Win {
         OPEN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         w.apply_theme(theme);
         w.set_icons();
-        w.st.borrow_mut().focus = w.c.e_url.0 as isize;
-        w.load();
-        w.show_page(PAGE_SERVER);
+        if pin.is_empty() {
+            w.st.borrow_mut().focus = w.c.e_url.0 as isize;
+            w.load();
+            w.show_page(PAGE_SERVER);
+        } else {
+            // Rien n'est lu ni chargé (albums, vignettes) avant le bon code PIN.
+            {
+                let mut st = w.st.borrow_mut();
+                st.pin = pin;
+                st.locked = true;
+                st.focus = w.c.e_unlock.0 as isize;
+            }
+            w.show_locked(true);
+            w.show_page(PAGE_LOCK);
+        }
         w.ready.set(true);
         w.place_default();
         w.layout();
@@ -2486,6 +2562,55 @@ impl Win {
                 f.toggle(c.t_lock);
                 f.end_card();
             }
+            PAGE_PRIVACY => {
+                f.header("Confidentialité", "Ce que voit quelqu'un qui passe devant ton écran.");
+                f.begin_card();
+                f.toggle(c.t_hide_covers);
+                f.end_card();
+                let has_pin = !self.st.borrow().pin.is_empty();
+                f.begin_card();
+                let bw = p(140);
+                let desc = if has_pin {
+                    "Activé : demandé à chaque ouverture de cette fenêtre."
+                } else {
+                    "Aucun : n'importe qui peut ouvrir cette fenêtre depuis l'icône."
+                };
+                let (top, h, x) = f.row("Code PIN des réglages", desc, if has_pin { bw } else { 0 });
+                show_win(c.b_del_pin, has_pin && page == PAGE_PRIVACY);
+                if has_pin {
+                    move_win(c.b_del_pin, x, top + (h - p(BTN_H)) / 2, bw, p(BTN_H));
+                    self.set_bg(c.b_del_pin, Bg::Card);
+                }
+                let fw = p(150);
+                let label = if has_pin { "Nouveau code PIN" } else { "Choisir un code PIN" };
+                for (title, desc, e) in [(label, PIN_CODE_HINT, c.e_pin), ("Confirmer le code PIN", "", c.e_pin2)] {
+                    let (top, h, x) = f.row(title, desc, fw);
+                    f.place_field(rect(x, top + (h - p(FIELD_H)) / 2, fw, p(FIELD_H)), e, 0);
+                }
+                f.end_card();
+            }
+            PAGE_LOCK => {
+                fixed = true;
+                f.cw = full_w.min(p(440));
+                f.x = (rc.right - f.cw) / 2;
+                f.y = ((rc.bottom - p(320)) / 2).max(p(28));
+                f.draws.push(Draw::Icon(rect(f.x, f.y, p(40), p(40)), Icon::Lock, Tone::Muted));
+                f.y += p(56);
+                f.header("Réglages protégés", "Saisis le code PIN pour accéder aux paramètres.");
+                f.begin_card();
+                f.field("Code PIN", c.e_unlock, "", "");
+                f.end_card();
+                let bw = p(180);
+                move_win(c.b_unlock, f.x, f.y, bw, p(BTN_H));
+                self.set_bg(c.b_unlock, Bg::Page);
+                let (msg, tone) = self.st.borrow().lock_msg.clone();
+                if !msg.is_empty() {
+                    let tw = f.cw - bw - p(16);
+                    let th = text_h(self.fonts.borrow().body, &msg, tw);
+                    let y = f.y + (p(BTN_H) - th).max(0) / 2;
+                    f.text(rect(f.x + bw + p(16), y, tw, th), &msg, Font::Body, tone);
+                }
+            }
             _ => {
                 let version = if self.portable {
                     format!("Version {VERSION} (portable)")
@@ -2525,8 +2650,11 @@ impl Win {
         for b in rule_btns {
             show_win(b, i == PAGE_RULES);
         }
-        invalidate(self.c.nav[old]);
-        invalidate(self.c.nav[i]);
+        for n in [old, i] {
+            if let Some(h) = self.c.nav.get(n) {
+                invalidate(*h);
+            }
+        }
         // Le clavier ne doit pas rester sur un contrôle désormais caché.
         unsafe {
             let f = GetFocus();
@@ -2889,6 +3017,7 @@ impl Win {
         let geo = self.geom(i, rc.right);
         let checked = self.grid_checked(i);
         let server = self.st.borrow().cover_server.clone();
+        let hide_covers = self.on(self.c.t_hide_covers);
         let has_focus = unsafe { GetFocus() } == h;
         let fonts = self.fonts.borrow();
         let g = self.grids[i].borrow();
@@ -2926,7 +3055,10 @@ impl Win {
                     cv.fill_round(rf(thumb), radius, t.soft);
                 }
                 let img = if on { inset(thumb, p(10)) } else { thumb };
-                match (!row.thumb.is_empty()).then(|| cached_cover(&server, &row.thumb)).flatten() {
+                match (!hide_covers && !row.thumb.is_empty())
+                    .then(|| cached_cover(&server, &row.thumb))
+                    .flatten()
+                {
                     Some(cover) => cv.image_round(&cover, rf(img), if on { p(10) as f32 } else { radius }),
                     None => {
                         cv.fill_round(
@@ -3214,6 +3346,18 @@ impl Win {
 
     fn command(&self, id: usize, code: u32, ctl: HWND) {
         let c = &self.c;
+        if self.st.borrow().locked {
+            // Verrouillé : seuls le code PIN (Entrée ou bouton) et la fermeture répondent.
+            let clicked = code == BN_CLICKED || ctl.is_invalid();
+            if clicked && (id == ID_SAVE || ctl == c.b_unlock) {
+                self.unlock();
+            } else if clicked && id == ID_CLOSE {
+                self.close();
+            } else if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                invalidate(c.content);
+            }
+            return;
+        }
         if id == ID_SAVE && (code == BN_CLICKED || ctl.is_invalid()) {
             self.save();
             return;
@@ -3257,6 +3401,13 @@ impl Win {
                     Some(Kind::Toggle) => {
                         let on = !self.on(ctl);
                         self.set_on(ctl, on);
+                        if ctl == c.t_hide_covers {
+                            if !on {
+                                self.load_covers();
+                            }
+                            invalidate(c.grid_albums);
+                            invalidate(c.grid_rule);
+                        }
                     }
                     _ if code == BN_DOUBLECLICKED => {}
                     Some(Kind::Nav(i)) => self.show_page(i),
@@ -3268,6 +3419,14 @@ impl Win {
                     _ if ctl == c.b_test || ctl == c.b_reload => self.test(false),
                     _ if ctl == c.b_next => self.next(),
                     _ if ctl == c.b_show_excluded => self.clear_excluded(),
+                    _ if ctl == c.b_del_pin => {
+                        self.st.borrow_mut().pin.clear();
+                        self.layout_content();
+                        self.set_msg("Le code PIN sera supprimé à l'enregistrement", Tone::Muted);
+                        unsafe {
+                            let _ = SetFocus(Some(c.e_pin));
+                        }
+                    }
                     _ if ctl == c.b_add_rule => {
                         {
                             let mut st = self.st.borrow_mut();
@@ -3337,6 +3496,10 @@ impl Win {
         self.set_on(c.t_link, cfg.desktop_link);
         self.set_on(c.t_lock, cfg.lock_screen);
 
+        self.set_on(c.t_hide_covers, cfg.hide_album_covers);
+        set_text(c.e_pin, "");
+        set_text(c.e_pin2, "");
+
         self.set_on(c.t_update, cfg.auto_update);
         if self.portable {
             self.set_owner(c.t_update, |o| {
@@ -3354,6 +3517,7 @@ impl Win {
             st.rules = cfg.album_rules.clone();
             st.cur = if st.rules.is_empty() { None } else { Some(0) };
             st.excluded = ui.excluded;
+            st.pin = cfg.settings_pin.clone();
         }
         self.update_key_cue();
         self.update_pin_hint();
@@ -3400,9 +3564,11 @@ impl Win {
             desktop_link: self.on(c.t_link),
             lock_screen: self.on(c.t_lock),
             auto_update: self.on(c.t_update),
+            hide_album_covers: self.on(c.t_hide_covers),
             ..Config::default()
         };
         let st = self.st.borrow();
+        cfg.settings_pin = st.pin.clone();
         cfg.albums = st.selected.clone();
         cfg.album_rules = st.rules.iter().filter(|r| !r.albums.is_empty()).cloned().collect();
         cfg
@@ -3413,13 +3579,39 @@ impl Win {
     }
 
     fn dirty(&self) -> bool {
+        if self.st.borrow().locked {
+            return false;
+        }
         let key = self.form_key();
-        key != self.st.borrow().clean
+        key != self.st.borrow().clean || !get_text(self.c.e_pin).is_empty() || !get_text(self.c.e_pin2).is_empty()
+    }
+
+    /// Nouveau code PIN saisi (haché), None s'il n'y en a pas ; Err si la saisie est invalide.
+    fn new_pin(&self) -> Result<Option<String>, String> {
+        let (a, b) = (get_text(self.c.e_pin), get_text(self.c.e_pin2));
+        if a.is_empty() && b.is_empty() {
+            return Ok(None);
+        }
+        crate::config::validate_pin(&a).map_err(|e| e.to_string())?;
+        if a != b {
+            return Err("les deux codes PIN saisis sont différents".into());
+        }
+        Ok(Some(crate::config::hash_pin(&a)))
     }
 
     /// Enregistre les réglages ; en cas d'erreur, l'explique et renvoie false.
     fn save(&self) -> bool {
-        match self.settings.save(self.form()) {
+        let mut cfg = self.form();
+        match self.new_pin() {
+            Err(e) => {
+                self.show_page(PAGE_PRIVACY);
+                self.message_box(&format!("Les réglages n'ont pas été enregistrés :\n\n{e}"), MB_ICONWARNING);
+                return false;
+            }
+            Ok(Some(h)) => cfg.settings_pin = h,
+            Ok(None) => {}
+        }
+        match self.settings.save(cfg) {
             Err(e) => {
                 self.message_box(&format!("Les réglages n'ont pas été enregistrés :\n\n{e}"), MB_ICONWARNING);
                 false
@@ -3427,10 +3619,13 @@ impl Win {
             Ok(saved) => {
                 self.filling.set(true);
                 set_text(self.c.e_key, "");
+                set_text(self.c.e_pin, "");
+                set_text(self.c.e_pin2, "");
                 self.filling.set(false);
                 let fp_changed = {
                     let mut st = self.st.borrow_mut();
                     st.has_key = true;
+                    st.pin = saved.settings_pin.clone();
                     let changed = st.cert_fp != saved.cert_fingerprint;
                     st.cert_fp = saved.cert_fingerprint.clone();
                     changed
@@ -3438,6 +3633,8 @@ impl Win {
                 self.update_key_cue();
                 if fp_changed {
                     self.update_pin_hint();
+                } else {
+                    self.layout_content(); // état du code PIN
                 }
                 let clean = self.form_key();
                 self.st.borrow_mut().clean = clean;
@@ -3490,6 +3687,9 @@ impl Win {
 
     /// Télécharge en arrière-plan les vignettes de couverture des albums affichés.
     fn load_covers(&self) {
+        if self.on(self.c.t_hide_covers) {
+            return;
+        }
         let input = self.form();
         let Ok(server) = normalize_server_url(&input.server_url) else {
             return;
@@ -3589,6 +3789,65 @@ impl Win {
         if covers {
             invalidate(self.c.grid_albums);
             invalidate(self.c.grid_rule);
+        }
+    }
+
+    /// Masque (verrouillé) ou réaffiche la navigation et les boutons du bas.
+    fn show_locked(&self, locked: bool) {
+        for h in self.c.nav.iter().chain([&self.c.b_next, &self.c.b_save]) {
+            show_win(*h, !locked);
+        }
+    }
+
+    /// Vérifie le code PIN saisi ; s'il est bon, charge et affiche les réglages.
+    fn unlock(&self) {
+        let pin = get_text(self.c.e_unlock);
+        self.filling.set(true);
+        set_text(self.c.e_unlock, "");
+        self.filling.set(false);
+        let now = std::time::Instant::now();
+        let wait = {
+            let f = lock(&PIN_FAILS);
+            f.1.filter(|t| *t > now).map(|t| (t - now).as_secs() + 1)
+        };
+        let msg = if let Some(s) = wait {
+            Some(format!("Trop d'essais : réessaie dans {s} s."))
+        } else if pin.is_empty() {
+            Some("Saisis le code PIN.".to_string())
+        } else if !crate::config::check_pin(&self.st.borrow().pin, &pin) {
+            let mut f = lock(&PIN_FAILS);
+            f.0 += 1;
+            if f.0 >= PIN_TRIES {
+                f.1 = Some(now + std::time::Duration::from_secs(PIN_WAIT_SECS));
+                logf!("réglages : {} codes PIN erronés", f.0);
+                Some(format!("Code PIN incorrect. Trop d'essais : réessaie dans {PIN_WAIT_SECS} s."))
+            } else {
+                Some("Code PIN incorrect.".to_string())
+            }
+        } else {
+            None
+        };
+        if let Some(m) = msg {
+            self.st.borrow_mut().lock_msg = (m, Tone::Err);
+            self.layout_content();
+            unsafe {
+                let _ = SetFocus(Some(self.c.e_unlock));
+            }
+            return;
+        }
+        *lock(&PIN_FAILS) = (0, None);
+        {
+            let mut st = self.st.borrow_mut();
+            st.locked = false;
+            st.lock_msg = Default::default();
+            st.focus = self.c.e_url.0 as isize;
+        }
+        self.show_locked(false);
+        self.load();
+        self.show_page(PAGE_SERVER);
+        self.layout();
+        unsafe {
+            let _ = SetFocus(Some(self.c.e_url));
         }
     }
 
@@ -3982,6 +4241,70 @@ mod tests {
             read_config(&cfg_path).unwrap().lock_screen,
             "modification enregistrée malgré « Non »"
         );
+
+        // Confidentialité : vignettes masquées et code PIN, vérifiés puis enregistrés.
+        let w = Win::create(Settings::new(&cfg_path)).expect("réouverture de la fenêtre");
+        {
+            let alerts = alerts.clone();
+            *w.alert.borrow_mut() = Some(Box::new(move |t, _| {
+                alerts.borrow_mut().push(t.to_string());
+                IDNO.0
+            }));
+        }
+        alerts.borrow_mut().clear();
+        click(&w, w.c.nav[PAGE_PRIVACY]);
+        assert!(shown(w.c.e_pin) && !shown(w.c.b_del_pin), "« Supprimer » sans code PIN");
+        click(&w, w.c.t_hide_covers);
+        assert!(w.form().hide_album_covers);
+        set_text(w.c.e_pin, "12");
+        set_text(w.c.e_pin2, "12");
+        assert!(w.dirty());
+        assert!(!w.save());
+        assert!(alerts.borrow()[0].contains("chiffres"), "{:?}", alerts.borrow());
+        set_text(w.c.e_pin, "2468");
+        set_text(w.c.e_pin2, "2469");
+        assert!(!w.save());
+        assert!(alerts.borrow()[1].contains("différents"), "{:?}", alerts.borrow());
+        set_text(w.c.e_pin2, "2468");
+        assert!(w.save());
+        assert!(!w.dirty() && get_text(w.c.e_pin).is_empty());
+        assert!(shown(w.c.b_del_pin), "« Supprimer » absent avec un code PIN");
+        let saved = read_config(&cfg_path).unwrap();
+        assert!(crate::config::check_pin(&saved.settings_pin, "2468"));
+        assert!(saved.hide_album_covers);
+        assert_eq!(saved.api_key, KEY);
+        unsafe {
+            let _ = DestroyWindow(w.hwnd);
+        }
+        assert!(pump_until(5, || !is_open()), "fenêtre non fermée");
+
+        // Réouverture : verrouillée, rien n'est lu ni chargé avant le bon code.
+        let w = Win::create(Settings::new(&cfg_path)).expect("fenêtre verrouillée");
+        assert!(w.st.borrow().locked);
+        assert!(shown(w.c.e_unlock) && shown(w.c.b_close));
+        assert!(!shown(w.c.e_url) && !shown(w.c.nav[PAGE_SERVER]) && !shown(w.c.b_save) && !shown(w.c.b_next));
+        assert_eq!(get_text(w.c.e_url), "", "réglages affichés avant le code PIN");
+        assert!(!w.dirty());
+        set_text(w.c.e_unlock, "0000");
+        send(w.hwnd, WM_COMMAND, ID_SAVE, 0); // touche Entrée
+        assert!(w.st.borrow().locked, "déverrouillée avec un mauvais code");
+        assert_eq!(w.st.borrow().lock_msg.1, Tone::Err);
+        assert_eq!(get_text(w.c.e_unlock), "");
+        set_text(w.c.e_unlock, "2468");
+        click(&w, w.c.b_unlock);
+        assert!(!w.st.borrow().locked, "bon code refusé");
+        assert!(shown(w.c.e_url) && shown(w.c.nav[PAGE_SERVER]) && shown(w.c.b_save));
+        assert_eq!(get_text(w.c.e_url), fake.url);
+        assert!(!w.dirty());
+
+        // Suppression du code PIN, effective à l'enregistrement.
+        click(&w, w.c.nav[PAGE_PRIVACY]);
+        click(&w, w.c.b_del_pin);
+        assert!(w.dirty());
+        assert!(w.save());
+        assert!(read_config(&cfg_path).unwrap().settings_pin.is_empty());
+        send(w.hwnd, WM_CLOSE, 0, 0);
+        assert!(pump_until(5, || !is_open()), "fenêtre non fermée");
     }
 
     /// Appli lancée « cachée » (STARTF_USESHOWWINDOW + SW_HIDE, ce que fait la mise à jour depuis
@@ -4083,6 +4406,7 @@ mod tests {
                 "planification",
                 "saisons",
                 "legende",
+                "confidentialite",
                 "mises-a-jour",
             ];
             for (i, file) in files.iter().enumerate() {
@@ -4091,6 +4415,17 @@ mod tests {
                 shot(w.hwnd, &dir.join(format!("{name}-{i}-{file}.png")));
             }
             *w.alert.borrow_mut() = Some(Box::new(|_, _| IDNO.0));
+            unsafe {
+                let _ = DestroyWindow(w.hwnd);
+            }
+            pump_until(2, || !is_open());
+            // Réglages protégés par un code PIN.
+            cfg.settings_pin = crate::config::hash_pin("1234");
+            save_config(&cfg_path, &cfg).unwrap();
+            let w = Win::create(Settings::new(&cfg_path)).unwrap();
+            w.show();
+            pump_until(1, || false);
+            shot(w.hwnd, &dir.join(format!("{name}-verrouille.png")));
             unsafe {
                 let _ = DestroyWindow(w.hwnd);
             }

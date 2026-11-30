@@ -80,6 +80,12 @@ impl Settings {
         }
     }
 
+    /// Code PIN enregistré (haché), vide s'il n'y en a pas : demandé avant d'afficher les réglages.
+    pub fn settings_pin(&self) -> String {
+        let _g = lock(&self.file);
+        read_config_or_default(&self.cfg_path).settings_pin
+    }
+
     /// Teste la connexion avec les réglages saisis et renvoie les albums, triés par nom.
     pub fn albums(&self, input: Config) -> Res<Vec<AlbumInfo>> {
         let mut input = self.merge_key(input)?;
